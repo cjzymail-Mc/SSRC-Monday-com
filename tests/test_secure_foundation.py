@@ -3,13 +3,17 @@ import http.client
 import json
 import io
 import os
+import socket
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 from flowboard.database import SCHEMA_VERSION, _migration_v1, _migration_v2, _migration_v3, _migration_v4, _migration_v5, _migration_v6, _migration_v7, _migration_v8, connect, copy_database, migrate
 from flowboard.transfer import MAX_FILE_BYTES, TransferError, make_xlsx, parse_upload, safe_cell
@@ -145,6 +149,39 @@ class FlowboardIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         return cookie.split(";", 1)[0], payload["csrf_token"]
+
+    def test_reset_while_reading_request_line_does_not_log_traceback(self):
+        request_closed = threading.Event()
+        shutdown_request = self.server.shutdown_request
+
+        def signal_request_closed(request):
+            shutdown_request(request)
+            request_closed.set()
+
+        with redirect_stderr(io.StringIO()) as errors, patch.object(
+            self.server, "shutdown_request", side_effect=signal_request_closed
+        ):
+            with socket.create_connection(self.server.server_address, timeout=5) as client:
+                # Abort the connection before the HTTP request line is complete.
+                linger_format = "HH" if os.name == "nt" else "ii"
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(linger_format, 1, 0))
+                client.sendall(b"GET /api/health HTTP/1.1")
+            self.assertTrue(request_closed.wait(5), "Reset connection was not closed")
+
+        self.assertEqual(errors.getvalue(), "")
+        status, payload, _ = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"status": "ok", "schema_version": SCHEMA_VERSION})
+
+    def test_unexpected_request_error_keeps_traceback(self):
+        with redirect_stderr(io.StringIO()) as errors:
+            try:
+                raise OSError("unexpected request error")
+            except OSError:
+                self.server.handle_error(None, ("127.0.0.1", 0))
+
+        self.assertIn("Traceback (most recent call last)", errors.getvalue())
+        self.assertIn("OSError: unexpected request error", errors.getvalue())
 
     def test_migration_preserves_existing_tasks_and_creates_backup(self):
         conn = connect(self.db_path)

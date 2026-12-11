@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 from flowboard.database import SCHEMA_VERSION, migrate
 from flowboard.desktop_activity import desktop_activity
@@ -29,6 +30,30 @@ ES_SYSTEM_REQUIRED = 0x00000001
 
 class DeploymentError(RuntimeError):
     pass
+
+
+def _marker_predates_windows_boot(marker):
+    # A protected process may have inherited an old PID. Use the recorded boot
+    # event, since subtracting uptime from wall time is sensitive to clock changes.
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        return False
+    query = "*[System[Provider[@Name='Microsoft-Windows-Kernel-General'] and EventID=12]]"
+    try:
+        event = subprocess.run(
+            [str(Path(system_root, "System32", "wevtutil.exe")), "qe", "System",
+             f"/q:{query}", "/rd:true", "/c:1", "/f:xml", "/uni:true"],
+            capture_output=True, check=True, timeout=5,
+        )
+        stamp = ElementTree.fromstring(event.stdout).findtext(".//{*}EventData/{*}Data[@Name='StartTime']")
+        # Round the boot time down so a marker in the same second is preserved.
+        match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z", stamp or "")
+        if not match:
+            return False
+        boot = datetime.fromisoformat(match[1]).replace(tzinfo=timezone.utc)
+        return marker.stat().st_mtime_ns < int(boot.timestamp()) * 1_000_000_000
+    except (OSError, subprocess.SubprocessError, ElementTree.ParseError, ValueError):
+        return False
 
 
 def _owner_is_alive(marker):
@@ -55,9 +80,12 @@ def _owner_is_alive(marker):
     kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
     handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
-        if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: process no longer exists
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: process no longer exists
             return False
-        raise DeploymentError("Cannot inspect the host lock owner; preserve the lock")
+        if error == 5 and _marker_predates_windows_boot(marker):  # ERROR_ACCESS_DENIED
+            return False
+        raise DeploymentError(f"Cannot inspect the host lock owner (PID {pid}, WinError {error}); preserve the lock")
     try:
         code = wintypes.DWORD()
         if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):

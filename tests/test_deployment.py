@@ -338,6 +338,37 @@ class DeploymentTests(unittest.TestCase):
     def test_update_automatically_starts_and_reads_external_attachments(self):
         self.assert_live_service("update")
 
+    @unittest.skipUnless(os.name == "nt", "Windows host lock recovery")
+    def test_access_denied_pid_requires_evidence_of_a_preboot_marker(self):
+        marker = self.data / ".flowboard-host.lock"
+        marker.parent.mkdir()
+        owner = "4872"
+        event = ("<Event xmlns='urn:example'><EventData><Data Name='StartTime'>"
+                 "2026-01-01T00:00:00.1234567Z</Data></EventData></Event>").encode("utf-16")
+        boot = 1767225600
+        with patch("ctypes.WinDLL") as kernel, patch("ctypes.get_last_error", return_value=5), \
+                patch.object(deploy.subprocess, "run") as query:
+            kernel.return_value.OpenProcess.return_value = None
+            for label, mtime, output in [
+                ("preboot", boot - 1, event), ("same second", boot, event),
+                ("current boot", boot + 10, event), ("no event", boot - 1, b""),
+                ("missing time", boot - 1, b"<Event/>"), ("unavailable log", boot - 1, None),
+            ]:
+                with self.subTest(label):
+                    marker.write_text(owner, encoding="ascii")
+                    os.utime(marker, (mtime, mtime))
+                    query.return_value.stdout = output
+                    query.side_effect = subprocess.TimeoutExpired("wevtutil", 5) if output is None else None
+                    if label == "preboot":
+                        with deploy.host_lock(marker):
+                            self.assertEqual(marker.read_text(), str(os.getpid()))
+                        self.assertFalse(marker.exists())
+                    else:
+                        with self.assertRaisesRegex(deploy.DeploymentError, "WinError 5"):
+                            with deploy.host_lock(marker):
+                                self.fail("An unverified lock was replaced")
+                        self.assertEqual(marker.read_text(), owner)
+
     def assert_live_service(self, action, *, stale_lock=False):
         self.install()
         if stale_lock:

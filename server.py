@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sqlite3
+import sys
 import threading
 import time
 from http import cookies
@@ -46,6 +47,11 @@ class FlowboardHTTPServer(ThreadingHTTPServer):
     daemon_threads=True
     def __init__(self,*args,**kwargs):self.stop_event=threading.Event();super().__init__(*args,**kwargs)
     def shutdown(self):self.stop_event.set();return super().shutdown()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], ConnectionResetError):
+            return
+        super().handle_error(request, client_address)
 
 
 class Handler(SimpleHTTPRequestHandler):
